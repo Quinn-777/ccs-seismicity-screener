@@ -1,0 +1,92 @@
+# Visits the Streamlit app in a real browser every 4 hours so it does not go
+# to sleep (Community Cloud hibernates apps after 12 hours without traffic).
+# If the app is already asleep, it clicks the wake-up button.
+# A failed run means the app could not be loaded; GitHub emails you about it.
+
+name: Keep app awake
+
+on:
+  schedule:
+    - cron: "23 */4 * * *"   # every 4 hours, times in UTC
+  workflow_dispatch:         # adds a "Run workflow" button for manual runs
+
+permissions: {}
+
+concurrency:
+  group: keep-awake
+
+jobs:
+  visit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      APP_URL: https://ccs-seismicity-screener.streamlit.app/method
+      EXPECTED_TEXT: Method & validation
+    steps:
+      - name: Install browser
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet playwright==1.66.1
+          "$RUNNER_TEMP/venv/bin/playwright" install --with-deps chromium
+
+      - name: Visit app and wake it if needed
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -u - <<'PY'
+          import os
+          import re
+          import sys
+          import time
+
+          from playwright.sync_api import Error, sync_playwright
+
+          URL = os.environ["APP_URL"]
+          EXPECTED_TEXT = os.environ["EXPECTED_TEXT"]
+          WAKE_BUTTON = re.compile(r"get this app back up", re.IGNORECASE)
+          ATTEMPTS = 3
+          WAIT_SECONDS = 240   # a sleeping app can take a few minutes to start
+          STAY_SECONDS = 20    # keep the session open briefly once it has loaded
+
+
+          def visit(browser):
+              """Return True once the app's own content is visible."""
+              page = browser.new_page()
+              try:
+                  page.goto(URL, wait_until="domcontentloaded", timeout=60_000)
+                  deadline = time.monotonic() + WAIT_SECONDS
+                  clicked = False
+                  while time.monotonic() < deadline:
+                      # The app itself is rendered inside an iframe.
+                      for frame in page.frames:
+                          try:
+                              button = frame.get_by_role("button", name=WAKE_BUTTON)
+                              if not clicked and button.count() > 0:
+                                  print("App is asleep. Clicking the wake-up button.")
+                                  button.first.click(timeout=10_000)
+                                  clicked = True
+                              text = frame.get_by_text(EXPECTED_TEXT)
+                              if text.count() > 0 and text.first.is_visible():
+                                  page.wait_for_timeout(STAY_SECONDS * 1000)
+                                  print("App is awake.")
+                                  return True
+                          except Error:
+                              pass  # the frame reloaded; check again next time
+                      page.wait_for_timeout(2_000)
+                  print("Timed out waiting for the app to load.")
+                  return False
+              finally:
+                  page.close()
+
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              for attempt in range(1, ATTEMPTS + 1):
+                  print(f"Attempt {attempt} of {ATTEMPTS}: {URL}")
+                  try:
+                      if visit(browser):
+                          sys.exit(0)
+                  except Error as error:
+                      print(f"Browser error: {error}")
+                  time.sleep(10)
+          sys.exit("The app could not be loaded.")
+          PY
